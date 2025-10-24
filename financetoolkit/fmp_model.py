@@ -1,14 +1,16 @@
-"""FMP Module"""
+"""FMP Module with Cache-First Logic"""
 
 __docformat__ = "google"
 
 
 import importlib.util
+import os
 import threading
 import time
 from datetime import datetime, timedelta
 from http.client import RemoteDisconnected
 from io import StringIO
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 
 import numpy as np
@@ -27,11 +29,107 @@ logger = logger_model.get_logger()
 yf_spec = importlib.util.find_spec("yfinance")
 ENABLE_YFINANCE = yf_spec is not None
 
-logger = logger_model.get_logger()
-
 # pylint: disable=no-member,too-many-locals,too-many-lines
 
 RETRY_LIMIT = 12
+
+# Cache-first configuration
+ENABLE_CACHE = True
+_cached_model = None
+_cache_writer = None
+
+
+def _get_cached_model():
+    """Get or create the cached model instance."""
+    global _cached_model
+    if _cached_model is None and ENABLE_CACHE:
+        try:
+            from financetoolkit.fmp_cached_model import FMPCachedModel
+            from dotenv import load_dotenv
+
+            # Load .env file
+            env_path = Path.cwd()
+            while env_path != env_path.parent:
+                env_file = env_path / ".env"
+                if env_file.exists():
+                    load_dotenv(env_file)
+                    break
+                env_path = env_path.parent
+
+            _cached_model = FMPCachedModel(
+                host=os.getenv("DB_HOST", "localhost"),
+                user=os.getenv("DB_USER", "root"),
+                password=os.getenv("DB_PASSWORD", ""),
+                database=os.getenv("DB_NAME", "fmp_cache"),
+                port=int(os.getenv("DB_PORT", "3306")),
+            )
+            logger.info("Cache-first mode enabled")
+        except Exception as e:
+            logger.warning(f"Could not initialize cache: {e}. Using API-only mode.")
+            return None
+    return _cached_model
+
+
+def _get_cache_writer():
+    """Get or create the cache writer instance."""
+    global _cache_writer
+    if _cache_writer is None and ENABLE_CACHE:
+        try:
+            from financetoolkit.fmp_cache_writer import get_cache_writer
+
+            _cache_writer = get_cache_writer()
+        except Exception as e:
+            logger.warning(f"Could not initialize cache writer: {e}")
+            return None
+    return _cache_writer
+
+
+def _is_data_complete(data: pd.DataFrame, start: str | None, end: str | None) -> bool:
+    """
+    Check if cached data is complete for the requested date range.
+
+    Args:
+        data (pd.DataFrame): The cached data.
+        start (str | None): Requested start date.
+        end (str | None): Requested end date.
+
+    Returns:
+        bool: True if data appears complete, False if missing data detected.
+    """
+    if data.empty:
+        return False
+
+    # If no date range specified, assume complete
+    if start is None and end is None:
+        return True
+
+    try:
+        # Convert index to timestamps for comparison
+        if hasattr(data.index, 'to_timestamp'):
+            data_dates = data.index.to_timestamp()
+        else:
+            data_dates = pd.to_datetime(data.index)
+
+        # Check start date
+        if start:
+            start_dt = pd.to_datetime(start)
+            # Allow some buffer (cached data should start within 1 year of request)
+            if data_dates.min() > start_dt + pd.Timedelta(days=365):
+                logger.debug(f"Cached data starts too late: {data_dates.min()} vs {start_dt}")
+                return False
+
+        # Check end date
+        if end:
+            end_dt = pd.to_datetime(end)
+            # Allow some buffer (cached data should end within 7 days of request)
+            if data_dates.max() < end_dt - pd.Timedelta(days=7):
+                logger.debug(f"Cached data ends too early: {data_dates.max()} vs {end_dt}")
+                return False
+
+        return True
+    except Exception as e:
+        logger.debug(f"Error checking data completeness: {e}")
+        return False
 
 
 def get_financial_data(
@@ -231,7 +329,7 @@ def get_financial_statement(
     return financial_statement
 
 
-def get_historical_data(
+def _get_historical_data_api(
     ticker: str,
     api_key: str,
     start: str | None = None,
@@ -245,7 +343,7 @@ def get_historical_data(
     user_subscription: str = "Free",
 ):
     """
-    Retrieves historical stock data for the given ticker from Financial Modeling Prep for a specified period.
+    [INTERNAL] Retrieves historical stock data from FMP API (original implementation).
     If start and/or end date are not provided, it defaults to 10 years from the current date.
 
     Note that when using a Free API key from FinancialModelingPrep it will be limited to 5 years.
@@ -410,6 +508,120 @@ def get_historical_data(
     return historical_data
 
 
+def get_historical_data(
+    ticker: str,
+    api_key: str,
+    start: str | None = None,
+    end: str | None = None,
+    interval: str = "1d",
+    return_column: str = "Adj Close",
+    risk_free_rate: pd.DataFrame = pd.DataFrame(),
+    include_dividends: bool = True,
+    divide_ohlc_by: int | float | None = None,
+    sleep_timer: bool = True,
+    user_subscription: str = "Free",
+):
+    """
+    Retrieves historical stock data with cache-first logic.
+    
+    This function implements a three-step process:
+    1. First attempts to retrieve data from MySQL cache
+    2. If data is missing or incomplete, fetches from FMP API
+    3. Caches the API results back to database for future use
+
+    Args:
+        ticker (str): The ticker symbol to retrieve data for.
+        api_key (str): API key for the financial data provider.
+        start (str, optional): A string representing the start date of the period to retrieve data for
+            in 'YYYY-MM-DD' format. Defaults to None.
+        end (str, optional): A string representing the end date of the period to retrieve data for
+            in 'YYYY-MM-DD' format. Defaults to None.
+        interval (str, optional): A string representing the interval to retrieve data for (e.g., '1d', '1wk').
+            Defaults to '1d'. Note: FMP only supports daily data for this endpoint, 'yearly' and 'quarterly'
+            will be converted to '1d'.
+        return_column (str, optional): A string representing the column to use for return calculations.
+            Defaults to 'Adj Close'.
+        risk_free_rate (pd.DataFrame, optional): A pandas DataFrame object containing the risk free rate data.
+            This is used to calculate the excess return and excess volatility. Defaults to an empty DataFrame.
+        include_dividends (bool, optional): A boolean representing whether to include dividends in the
+            historical data. Defaults to True.
+        divide_ohlc_by (int | float | None, optional): A value to divide the OHLC data by.
+            This is useful if the OHLC data is presented in percentages or similar. Defaults to None.
+        sleep_timer (bool, optional): Whether to set a sleep timer when the rate limit is reached. Note that this
+            only works if you have a Premium subscription (Starter or higher) from FinancialModelingPrep.
+            Defaults to True.
+        user_subscription (str): The subscription type of the user. Defaults to "Free". Used to determine retry logic
+            on rate limits.
+
+    Raises:
+        ValueError: If the start date is after the end date.
+
+    Returns:
+        pd.DataFrame: A pandas DataFrame object containing the historical stock data for the given ticker.
+                      The index of the DataFrame is the date of the data and the columns include OHLC, Volume,
+                      Dividends (if requested), Log Return, Cumulative Return, Volatility, and Excess Return.
+                      Returns an empty DataFrame if data retrieval fails or no data is found for the given parameters.
+    """
+    cached_data = pd.DataFrame()
+    
+    # Step 1: Try to get data from cache
+    if ENABLE_CACHE:
+        try:
+            cached_model = _get_cached_model()
+            if cached_model:
+                logger.debug(f"Attempting to retrieve cached data for {ticker}")
+                cached_data = cached_model.get_historical_data(
+                    ticker=ticker,
+                    start=start,
+                    end=end,
+                    interval=interval,
+                    return_column=return_column,
+                    risk_free_rate=risk_free_rate,
+                    include_dividends=include_dividends,
+                    divide_ohlc_by=divide_ohlc_by,
+                )
+                
+                # Check if cached data is complete
+                if _is_data_complete(cached_data, start, end):
+                    logger.info(f"Using cached data for {ticker} (cache hit)")
+                    return cached_data
+                else:
+                    logger.info(f"Cached data incomplete for {ticker}, falling back to API")
+        except Exception as e:
+            logger.warning(f"Error retrieving from cache for {ticker}: {e}")
+    
+    # Step 2: Fetch from API if cache miss or incomplete
+    logger.info(f"Fetching data from FMP API for {ticker}")
+    api_data = _get_historical_data_api(
+        ticker=ticker,
+        api_key=api_key,
+        start=start,
+        end=end,
+        interval=interval,
+        return_column=return_column,
+        risk_free_rate=risk_free_rate,
+        include_dividends=include_dividends,
+        divide_ohlc_by=divide_ohlc_by,
+        sleep_timer=sleep_timer,
+        user_subscription=user_subscription,
+    )
+    
+    # Step 3: Cache the API results if successful
+    if not api_data.empty and ENABLE_CACHE:
+        try:
+            cache_writer = _get_cache_writer()
+            if cache_writer:
+                logger.debug(f"Caching API data for {ticker}")
+                # Ensure company exists in database
+                cache_writer.ensure_company_exists(ticker)
+                # Write historical data
+                cache_writer.write_historical_data(ticker, api_data)
+        except Exception as e:
+            logger.warning(f"Error caching API data for {ticker}: {e}")
+    
+    return api_data
+
+
 def get_intraday_data(
     ticker: str,
     api_key: str,
@@ -567,6 +779,7 @@ def get_historical_statistics(ticker: str, api_key: str) -> pd.Series:
     Returns:
         pd.Series: A Sries containing the statistics for the given ticker.
     """
+    # Use cache-aware get_profile function
     profile, _ = get_profile(tickers=ticker, api_key=api_key, progress_bar=False)
 
     profile_df = pd.Series(
@@ -1013,14 +1226,14 @@ def get_analyst_estimates(
     return pd.DataFrame(), no_data
 
 
-def get_profile(
+def _get_profile_api(
     tickers: list[str] | str,
     api_key: str,
     progress_bar: bool = True,
     user_subscription: str = "Free",
 ) -> pd.DataFrame:
     """
-    Gives information about the profile of a company which includes i.a. beta, company description, industry and sector.
+    [INTERNAL] Gets company profile from FMP API (original implementation).
 
     Args:
         ticker (list or string): the company ticker (for example: "AAPL")
@@ -1137,15 +1350,104 @@ def get_profile(
     return pd.DataFrame(), no_data
 
 
-def get_quote(
+def get_profile(
+    tickers: list[str] | str,
+    api_key: str,
+    progress_bar: bool = True,
+    user_subscription: str = "Free",
+) -> tuple[pd.DataFrame, list[str]]:
+    """
+    Gives information about company profile with cache-first logic.
+    
+    This function implements a three-step process:
+    1. First attempts to retrieve profile data from MySQL cache
+    2. If data is missing, fetches from FMP API
+    3. Caches the API results back to database for future use
+
+    Args:
+        tickers (list or str): Company ticker(s).
+        api_key (str): API Key from FinancialModelingPrep.
+        progress_bar (bool): Whether to show a progress bar. Defaults to True.
+        user_subscription (str): The subscription type. Defaults to "Free".
+
+    Returns:
+        tuple: (DataFrame with profile data, list of tickers with no data)
+    """
+    if isinstance(tickers, str):
+        ticker_list = [tickers]
+    elif isinstance(tickers, list):
+        ticker_list = tickers
+    else:
+        raise ValueError(f"Type for the tickers ({type(tickers)}) variable is invalid.")
+    
+    cached_profiles = pd.DataFrame()
+    missing_tickers = ticker_list.copy()
+    no_data = []
+    
+    # Step 1: Try to get profiles from cache
+    if ENABLE_CACHE:
+        try:
+            cached_model = _get_cached_model()
+            if cached_model:
+                logger.debug(f"Attempting to retrieve cached profiles for {len(ticker_list)} tickers")
+                cached_profiles, cached_missing = cached_model.get_profile(
+                    tickers=ticker_list,
+                    progress_bar=progress_bar,
+                )
+                
+                if not cached_profiles.empty:
+                    # Determine which tickers were found in cache
+                    cached_tickers = cached_profiles.columns.tolist()
+                    missing_tickers = [t for t in ticker_list if t not in cached_tickers]
+                    logger.info(f"Cache hit for {len(cached_tickers)} profile(s), {len(missing_tickers)} missing")
+                else:
+                    logger.info(f"No cached profiles found, fetching all from API")
+        except Exception as e:
+            logger.warning(f"Error retrieving profiles from cache: {e}")
+    
+    # Step 2: Fetch missing profiles from API
+    api_profiles = pd.DataFrame()
+    if missing_tickers:
+        logger.info(f"Fetching {len(missing_tickers)} profile(s) from FMP API")
+        api_profiles, no_data = _get_profile_api(
+            tickers=missing_tickers,
+            api_key=api_key,
+            progress_bar=progress_bar,
+            user_subscription=user_subscription,
+        )
+        
+        # Step 3: Cache the API results
+        if not api_profiles.empty and ENABLE_CACHE:
+            try:
+                cache_writer = _get_cache_writer()
+                if cache_writer:
+                    logger.debug(f"Caching {len(api_profiles.columns)} profile(s)")
+                    for ticker in api_profiles.columns:
+                        cache_writer.write_company_profile(ticker, api_profiles[ticker])
+            except Exception as e:
+                logger.warning(f"Error caching profile data: {e}")
+    
+    # Combine cached and API results
+    if not cached_profiles.empty and not api_profiles.empty:
+        combined_profiles = pd.concat([cached_profiles, api_profiles], axis=1)
+    elif not cached_profiles.empty:
+        combined_profiles = cached_profiles
+    elif not api_profiles.empty:
+        combined_profiles = api_profiles
+    else:
+        combined_profiles = pd.DataFrame()
+    
+    return combined_profiles, no_data
+
+
+def _get_quote_api(
     tickers: list[str] | str,
     api_key: str,
     progress_bar: bool = True,
     user_subscription: str = "Free",
 ) -> pd.DataFrame:
     """
-    Gives information about the quote of a company which includes i.a. high/low close prices,
-    price-to-earning ratio and shares outstanding.
+    [INTERNAL] Gets company quote from FMP API (original implementation).
 
     Args:
         ticker (list or string): the company ticker (for example: "AMD")
@@ -1234,6 +1536,89 @@ def get_quote(
         quote_dataframe = quote_dataframe.rename(index=naming)
 
     return quote_dataframe, no_data
+
+
+def get_quote(
+    tickers: list[str] | str,
+    api_key: str,
+    progress_bar: bool = True,
+    user_subscription: str = "Free",
+) -> tuple[pd.DataFrame, list[str]]:
+    """
+    Gives information about company quotes with cache-first logic.
+    
+    This function implements a three-step process:
+    1. First attempts to retrieve quote data from MySQL cache
+    2. If data is missing, fetches from FMP API
+    3. Caches the API results back to database for future use
+
+    Args:
+        tickers (list or str): Company ticker(s).
+        api_key (str): API Key from FinancialModelingPrep.
+        progress_bar (bool): Whether to show a progress bar. Defaults to True.
+        user_subscription (str): The subscription type. Defaults to "Free".
+
+    Returns:
+        tuple: (DataFrame with quote data, list of tickers with no data)
+    """
+    if isinstance(tickers, str):
+        ticker_list = [tickers]
+    elif isinstance(tickers, list):
+        ticker_list = tickers
+    else:
+        raise ValueError(f"Type for the tickers ({type(tickers)}) variable is invalid.")
+    
+    cached_quotes = pd.DataFrame()
+    missing_tickers = ticker_list.copy()
+    no_data = []
+    
+    # Step 1: Try to get quotes from cache
+    if ENABLE_CACHE:
+        try:
+            cached_model = _get_cached_model()
+            if cached_model:
+                logger.debug(f"Attempting to retrieve cached quotes for {len(ticker_list)} tickers")
+                cached_quotes, cached_missing = cached_model.get_quote(
+                    tickers=ticker_list,
+                    progress_bar=progress_bar,
+                )
+                
+                if not cached_quotes.empty:
+                    # Determine which tickers were found in cache
+                    cached_tickers = cached_quotes.columns.tolist()
+                    missing_tickers = [t for t in ticker_list if t not in cached_tickers]
+                    logger.info(f"Cache hit for {len(cached_tickers)} quote(s), {len(missing_tickers)} missing")
+                else:
+                    logger.info(f"No cached quotes found, fetching all from API")
+        except Exception as e:
+            logger.warning(f"Error retrieving quotes from cache: {e}")
+    
+    # Step 2: Fetch missing quotes from API
+    api_quotes = pd.DataFrame()
+    if missing_tickers:
+        logger.info(f"Fetching {len(missing_tickers)} quote(s) from FMP API")
+        api_quotes, no_data = _get_quote_api(
+            tickers=missing_tickers,
+            api_key=api_key,
+            progress_bar=progress_bar,
+            user_subscription=user_subscription,
+        )
+        
+        # Step 3: Cache the API results (quotes are derived from historical data)
+        # Note: Quotes are typically latest prices, so we don't separately cache them
+        # They will be included when historical data is cached
+    
+    # Combine cached and API results
+    if not cached_quotes.empty and not api_quotes.empty:
+        combined_quotes = pd.concat([cached_quotes, api_quotes], axis=1)
+    elif not cached_quotes.empty:
+        combined_quotes = cached_quotes
+    elif not api_quotes.empty:
+        combined_quotes = api_quotes
+    else:
+        combined_quotes = pd.DataFrame()
+    
+    return combined_quotes, no_data
 
 
 def get_rating(
