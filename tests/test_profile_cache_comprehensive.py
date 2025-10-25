@@ -14,6 +14,7 @@ import pytest
 import pandas as pd
 import numpy as np
 from datetime import datetime, date
+from decimal import Decimal
 
 # Import the modules we're testing
 from financetoolkit import fmp_model
@@ -358,7 +359,8 @@ class TestFieldValidation:
             for field in numeric_fields:
                 if field in profile.index and not pd.isna(profile[field]):
                     value = profile[field]
-                    assert isinstance(value, (int, float, np.number)), f"{field} should be numeric, got {type(value)}"
+                    # Include Decimal as a valid numeric type for database precision
+                    assert isinstance(value, (int, float, np.number, Decimal)), f"{field} should be numeric, got {type(value)}"
             
             print("✓ Numeric fields have correct types")
 
