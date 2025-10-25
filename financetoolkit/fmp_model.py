@@ -794,7 +794,7 @@ def get_historical_statistics(ticker: str, api_key: str) -> pd.Series:
             "GMT Offset",
             "Timezone",
             "Exchange Timezone Name",
-            "IPO Date",
+            "IPO Date"
         ],
         dtype=object,
     )
