@@ -801,10 +801,10 @@ def get_historical_statistics(ticker: str, api_key: str) -> pd.Series:
     if not profile.empty:
         profile = profile.loc[:, ticker]
 
-        profile_df.loc["Currency"] = profile.loc["Currency"]
-        profile_df.loc["Symbol"] = profile.loc["Symbol"]
-        profile_df.loc["Exchange Name"] = profile.loc["Exchange"]
-        profile_df.loc["IPO Date"] = profile.loc["IPO Date"]
+        profile_df.loc["Currency"] = profile.loc["Currency"] if "Currency" in profile.index else None
+        profile_df.loc["Symbol"] = profile.loc["Symbol"] if "Symbol" in profile.index else None
+        profile_df.loc["Exchange Name"] = profile.loc["Exchange"] if "Exchange" in profile.index else None
+        profile_df.loc["IPO Date"] = profile.loc["IPO Date"] if "IPO Date" in profile.index else None
 
     return profile_df
 

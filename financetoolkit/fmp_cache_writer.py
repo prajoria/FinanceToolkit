@@ -159,7 +159,7 @@ class FMPCacheWriter:
 
     def write_company_profile(self, ticker: str, profile_data: pd.Series) -> bool:
         """
-        Write company profile data to cache.
+        Write company profile data to cache in the new company_profile table.
 
         Args:
             ticker (str): The ticker symbol.
@@ -176,34 +176,119 @@ class FMPCacheWriter:
             conn = self._get_connection()
             cursor = conn.cursor()
 
-            # Prepare data for insertion
+            # Helper function to safely get values with type conversion
+            def safe_get(key, default=None, convert_type=None):
+                value = profile_data.get(key, default)
+                if value is None or pd.isna(value) or value == "":
+                    return None
+                if convert_type:
+                    try:
+                        if convert_type == int:
+                            # Handle float-to-int conversion
+                            return int(float(value))
+                        elif convert_type == bool:
+                            # Handle string boolean conversion
+                            if isinstance(value, str):
+                                return value.lower() in ('true', '1', 'yes', 'on')
+                            return bool(value)
+                        else:
+                            return convert_type(value)
+                    except (ValueError, TypeError):
+                        return None
+                return value
+
+            # Prepare data for insertion with complete field mapping
             insert_query = """
-                INSERT INTO companies
-                (symbol, name, exchange, currency, country, is_etf, is_actively_trading)
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO company_profile
+                (symbol, price, beta, vol_avg, mkt_cap, last_div, `range`, changes,
+                 company_name, currency, cik, isin, cusip, exchange, exchange_short_name,
+                 industry, website, description, ceo, sector, country, full_time_employees,
+                 phone, address, city, state, zip, dcf_diff, dcf, ipo_date,
+                 image, default_image, is_etf, is_actively_trading, is_adr, is_fund)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON DUPLICATE KEY UPDATE
-                    name = VALUES(name),
-                    exchange = VALUES(exchange),
+                    price = VALUES(price),
+                    beta = VALUES(beta),
+                    vol_avg = VALUES(vol_avg),
+                    mkt_cap = VALUES(mkt_cap),
+                    last_div = VALUES(last_div),
+                    `range` = VALUES(`range`),
+                    changes = VALUES(changes),
+                    company_name = VALUES(company_name),
                     currency = VALUES(currency),
+                    cik = VALUES(cik),
+                    isin = VALUES(isin),
+                    cusip = VALUES(cusip),
+                    exchange = VALUES(exchange),
+                    exchange_short_name = VALUES(exchange_short_name),
+                    industry = VALUES(industry),
+                    website = VALUES(website),
+                    description = VALUES(description),
+                    ceo = VALUES(ceo),
+                    sector = VALUES(sector),
                     country = VALUES(country),
+                    full_time_employees = VALUES(full_time_employees),
+                    phone = VALUES(phone),
+                    address = VALUES(address),
+                    city = VALUES(city),
+                    state = VALUES(state),
+                    zip = VALUES(zip),
+                    dcf_diff = VALUES(dcf_diff),
+                    dcf = VALUES(dcf),
+                    ipo_date = VALUES(ipo_date),
+                    image = VALUES(image),
+                    default_image = VALUES(default_image),
                     is_etf = VALUES(is_etf),
-                    is_actively_trading = VALUES(is_actively_trading)
+                    is_actively_trading = VALUES(is_actively_trading),
+                    is_adr = VALUES(is_adr),
+                    is_fund = VALUES(is_fund),
+                    updated_at = CURRENT_TIMESTAMP
             """
 
+            # Map profile data to database fields with proper type conversions
             data = (
                 ticker,
-                profile_data.get("Company Name", profile_data.get("companyName")),
-                profile_data.get("Exchange", profile_data.get("exchange")),
-                profile_data.get("Currency", profile_data.get("currency")),
-                profile_data.get("Country", profile_data.get("country")),
-                profile_data.get("Is ETF", False),
-                profile_data.get("Is Actively Trading", True),
+                safe_get("Price", convert_type=float),
+                safe_get("Beta", convert_type=float),
+                safe_get("Average Volume", convert_type=int),
+                safe_get("Market Capitalization", convert_type=int),
+                safe_get("Last Dividend", convert_type=float),
+                safe_get("Range"),
+                safe_get("Change", convert_type=float),
+                safe_get("Company Name"),
+                safe_get("Currency"),
+                safe_get("CIK"),
+                safe_get("ISIN"),
+                safe_get("CUSIP"),
+                safe_get("Exchange"),
+                safe_get("Exchange Full Name"),
+                safe_get("Industry"),
+                safe_get("Website"),
+                safe_get("Description"),
+                safe_get("CEO"),
+                safe_get("Sector"),
+                safe_get("Country"),
+                safe_get("Full Time Employees", convert_type=int),
+                safe_get("Phone"),
+                safe_get("Address"),
+                safe_get("City"),
+                safe_get("State"),
+                safe_get("ZIP Code"),
+                safe_get("DCF Difference", convert_type=float),
+                safe_get("DCF", convert_type=float),
+                safe_get("IPO Date"),  # Will be converted to date by MySQL
+                safe_get("Image"),
+                safe_get("Default Image", convert_type=bool),
+                safe_get("Is ETF", False, convert_type=bool),
+                safe_get("Is Actively Trading", True, convert_type=bool),
+                safe_get("Is ADR", False, convert_type=bool),
+                safe_get("Is Fund", False, convert_type=bool),
             )
 
             cursor.execute(insert_query, data)
             conn.commit()
 
-            logger.info(f"Successfully cached profile data for {ticker}")
+            logger.info(f"Successfully cached complete profile data for {ticker}")
             cursor.close()
             return True
 

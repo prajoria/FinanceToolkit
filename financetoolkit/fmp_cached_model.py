@@ -190,7 +190,7 @@ class FMPCachedModel:
 
     def get_historical_statistics(self, ticker: str, api_key: str = "") -> pd.Series:
         """
-        Retrieve statistics about ticker's historical data from cache.
+        Retrieve statistics about ticker's historical data from cache using company_profile table.
 
         Args:
             ticker (str): The ticker to retrieve statistics for.
@@ -204,8 +204,8 @@ class FMPCachedModel:
 
         try:
             query = """
-                SELECT currency, exchange, type as instrument_type
-                FROM companies
+                SELECT currency, exchange, industry as instrument_type
+                FROM company_profile
                 WHERE symbol = %s
             """
             cursor.execute(query, (ticker,))
@@ -249,7 +249,7 @@ class FMPCachedModel:
         user_subscription: str = "Free",
     ) -> tuple[pd.DataFrame, list[str]]:
         """
-        Gives information about company profiles from cache.
+        Gives information about company profiles from cache using the new company_profile table.
 
         Args:
             tickers (list or str): Company ticker(s).
@@ -282,23 +282,57 @@ class FMPCachedModel:
         try:
             for ticker in ticker_iterator:
                 query = """
-                    SELECT symbol, name, exchange, currency, country, 
-                           is_etf, is_actively_trading
-                    FROM companies
+                    SELECT symbol, price, beta, vol_avg, mkt_cap, last_div, `range`, changes,
+                           company_name, currency, cik, isin, cusip, exchange, exchange_short_name,
+                           industry, website, description, ceo, sector, country, full_time_employees,
+                           phone, address, city, state, zip, dcf_diff, dcf, ipo_date,
+                           image, default_image, is_etf, is_actively_trading, is_adr, is_fund
+                    FROM company_profile
                     WHERE symbol = %s
                 """
                 cursor.execute(query, (ticker,))
                 result = cursor.fetchone()
 
                 if result:
-                    # Convert to DataFrame format similar to FMP
+                    # Convert to DataFrame format matching FMP API structure
                     profile_series = pd.Series(
                         {
                             "Symbol": result["symbol"],
-                            "Company Name": result["name"],
-                            "Exchange": result["exchange"],
+                            "Price": result["price"],
+                            "Beta": result["beta"],
+                            "Average Volume": result["vol_avg"],
+                            "Market Capitalization": result["mkt_cap"],
+                            "Last Dividend": result["last_div"],
+                            "Range": result["range"],
+                            "Change": result["changes"],
+                            "Company Name": result["company_name"],
                             "Currency": result["currency"],
+                            "CIK": result["cik"],
+                            "ISIN": result["isin"],
+                            "CUSIP": result["cusip"],
+                            "Exchange": result["exchange"],
+                            "Exchange Full Name": result["exchange_short_name"],
+                            "Industry": result["industry"],
+                            "Website": result["website"],
+                            "Description": result["description"],
+                            "CEO": result["ceo"],
+                            "Sector": result["sector"],
                             "Country": result["country"],
+                            "Full Time Employees": result["full_time_employees"],
+                            "Phone": result["phone"],
+                            "Address": result["address"],
+                            "City": result["city"],
+                            "State": result["state"],
+                            "ZIP Code": result["zip"],
+                            "DCF Difference": result["dcf_diff"],
+                            "DCF": result["dcf"],
+                            "IPO Date": result["ipo_date"],
+                            "Image": result["image"],
+                            "Default Image": result["default_image"],
+                            "Is ETF": result["is_etf"],
+                            "Is Actively Trading": result["is_actively_trading"],
+                            "Is ADR": result["is_adr"],
+                            "Is Fund": result["is_fund"],
                         }
                     )
                     profile_dict[ticker] = profile_series
