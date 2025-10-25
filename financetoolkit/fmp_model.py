@@ -783,7 +783,7 @@ def get_historical_statistics(ticker: str, api_key: str) -> pd.Series:
     profile, _ = get_profile(tickers=ticker, api_key=api_key, progress_bar=False)
 
     profile_df = pd.Series(
-        [np.nan] * 9,
+        [np.nan] * 10,
         index=[
             "Currency",
             "Symbol",
@@ -794,6 +794,7 @@ def get_historical_statistics(ticker: str, api_key: str) -> pd.Series:
             "GMT Offset",
             "Timezone",
             "Exchange Timezone Name",
+            "IPO Date",
         ],
         dtype=object,
     )
