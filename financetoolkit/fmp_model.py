@@ -27,6 +27,10 @@ logger = logger_model.get_logger()
 yf_spec = importlib.util.find_spec("yfinance")
 ENABLE_YFINANCE = yf_spec is not None
 
+# Check if OpenBB Platform is installed
+obb_spec = importlib.util.find_spec("openbb")
+ENABLE_OBB_CACHED = obb_spec is not None
+
 logger = logger_model.get_logger()
 
 # pylint: disable=no-member,too-many-locals,too-many-lines
@@ -245,8 +249,12 @@ def get_historical_data(
     user_subscription: str = "Free",
 ):
     """
-    Retrieves historical stock data for the given ticker from Financial Modeling Prep for a specified period.
-    If start and/or end date are not provided, it defaults to 10 years from the current date.
+    Retrieves historical stock data for the given ticker with intelligent multi-tier caching.
+    
+    This function uses a three-tier fallback strategy:
+    1. OpenBB Platform's FMP cached provider (MySQL cache) - fastest
+    2. Direct FMP API - when cache fails
+    3. CBOE free provider - when FMP rate limits or authentication fails
 
     Note that when using a Free API key from FinancialModelingPrep it will be limited to 5 years.
 
@@ -265,7 +273,7 @@ def get_historical_data(
         risk_free_rate (pd.DataFrame, optional): A pandas DataFrame object containing the risk free rate data.
             This is used to calculate the excess return and excess volatility. Defaults to an empty DataFrame.
         include_dividends (bool, optional): A boolean representing whether to include dividends in the
-            historical data. Defaults to True.
+            historical data. Defaults to True. Note: CBOE fallback does not support dividends.
         divide_ohlc_by (int | float | None, optional): A value to divide the OHLC data by.
             This is useful if the OHLC data is presented in percentages or similar. Defaults to None.
         sleep_timer (bool, optional): Whether to set a sleep timer when the rate limit is reached. Note that this
@@ -281,7 +289,191 @@ def get_historical_data(
         pd.DataFrame: A pandas DataFrame object containing the historical stock data for the given ticker.
                       The index of the DataFrame is the date of the data and the columns include OHLC, Volume,
                       Dividends (if requested), Log Return, Cumulative Return, Volatility, and Excess Return.
-                      Returns an empty DataFrame if data retrieval fails or no data is found for the given parameters.
+                      Returns an empty DataFrame if all data retrieval methods fail.
+    """
+    # Tier 1: Try OpenBB Platform's cached provider first if available
+    if ENABLE_OBB_CACHED:
+        try:
+            from openbb import obb
+
+            logger.info(
+                f"[Tier 1/3] Attempting to retrieve {ticker} data using OpenBB Platform cached provider"
+            )
+
+            # Map interval to OpenBB format (FMP only supports daily for historical endpoint)
+            obb_interval = "1d" if interval in ["yearly", "quarterly", "1d"] else interval
+
+            # Call OpenBB Platform with fmp_cached provider
+            result = obb.equity.price.historical(
+                symbol=ticker,
+                provider="fmp_cached",
+                start_date=start,
+                end_date=end,
+                interval=obb_interval,
+                include_dividends=include_dividends,
+            )
+
+            # Convert OBBject to DataFrame
+            if hasattr(result, "to_df"):
+                cached_data = result.to_df()
+            else:
+                cached_data = pd.DataFrame(result.results)
+
+            if not cached_data.empty:
+                # Rename columns from lowercase to Title case to match FinanceToolkit format
+                cached_data = cached_data.rename(
+                    columns={
+                        "open": "Open",
+                        "high": "High",
+                        "low": "Low",
+                        "close": "Close",
+                        "volume": "Volume",
+                        "dividend": "Dividends",
+                    }
+                )
+
+                # Ensure date is the index and convert to period
+                if "date" in cached_data.columns:
+                    cached_data = cached_data.set_index("date")
+
+                cached_data.index = pd.to_datetime(cached_data.index)
+                cached_data.index = cached_data.index.to_period(freq="D")
+
+                # Add Adj Close column (same as Close for FMP data)
+                if "Adj Close" not in cached_data.columns:
+                    cached_data["Adj Close"] = cached_data["Close"]
+
+                # Ensure column order matches original implementation
+                base_columns = ["Open", "High", "Low", "Close", "Adj Close", "Volume"]
+                if include_dividends and "Dividends" in cached_data.columns:
+                    base_columns.append("Dividends")
+
+                # Only keep columns that exist in the data
+                available_columns = [col for col in base_columns if col in cached_data.columns]
+                cached_data = cached_data[available_columns]
+
+                # Handle Dividends column if not present but requested
+                if include_dividends and "Dividends" not in cached_data.columns:
+                    cached_data["Dividends"] = 0
+
+                # Apply divide_ohlc_by if specified
+                if divide_ohlc_by:
+                    np.seterr(divide="ignore", invalid="ignore")
+                    ohlc_cols = ["Open", "High", "Low", "Close", "Adj Close"]
+                    cached_data[ohlc_cols] = cached_data[ohlc_cols].div(divide_ohlc_by)
+
+                # Enrich data with returns, volatility, etc.
+                cached_data = helpers.enrich_historical_data(
+                    historical_data=cached_data,
+                    start=start,
+                    end=end,
+                    return_column=return_column,
+                    risk_free_rate=risk_free_rate,
+                )
+
+                logger.info(
+                    f"[OK] Successfully retrieved {ticker} data from OpenBB Platform cache"
+                )
+                return cached_data
+
+        except Exception as e:
+            logger.warning(
+                f"[Tier 1/3] OpenBB Platform cached provider failed for {ticker}: {str(e)}. "
+                f"Falling back to direct FMP API."
+            )
+
+    # Tier 2: Fall back to direct FMP API implementation
+    logger.info(f"[Tier 2/3] Retrieving {ticker} data using direct FMP API")
+    
+    try:
+        fmp_data = _get_historical_data_direct(
+            ticker=ticker,
+            api_key=api_key,
+            start=start,
+            end=end,
+            interval=interval,
+            return_column=return_column,
+            risk_free_rate=risk_free_rate,
+            include_dividends=include_dividends,
+            divide_ohlc_by=divide_ohlc_by,
+            sleep_timer=sleep_timer,
+            user_subscription=user_subscription,
+        )
+        
+        if not fmp_data.empty:
+            logger.info(f"[OK] Successfully retrieved {ticker} data from direct FMP API")
+            return fmp_data
+        else:
+            logger.warning(f"[Tier 2/3] Direct FMP API returned empty data for {ticker}")
+            
+    except Exception as e:
+        logger.warning(f"[Tier 2/3] Direct FMP API failed for {ticker}: {str(e)}")
+    
+    # Tier 3: Final fallback to CBOE free provider
+    logger.info(f"[Tier 3/3] Attempting CBOE free provider as final fallback for {ticker}")
+    
+    if include_dividends:
+        logger.warning(
+            f"CBOE provider does not support dividends for {ticker}. "
+            f"Dividend data will be set to 0."
+        )
+    
+    cboe_data = _get_historical_data_cboe(
+        ticker=ticker,
+        start=start,
+        end=end,
+        interval=interval,
+        return_column=return_column,
+        risk_free_rate=risk_free_rate,
+        divide_ohlc_by=divide_ohlc_by,
+    )
+    
+    if not cboe_data.empty:
+        logger.info(f"[OK] Successfully retrieved {ticker} data from CBOE provider")
+        return cboe_data
+    
+    # All tiers failed
+    logger.error(f"[ERROR] All data retrieval methods failed for {ticker}")
+    return pd.DataFrame()
+
+
+def _get_historical_data_direct(
+    ticker: str,
+    api_key: str,
+    start: str | None = None,
+    end: str | None = None,
+    interval: str = "1d",
+    return_column: str = "Adj Close",
+    risk_free_rate: pd.DataFrame = pd.DataFrame(),
+    include_dividends: bool = True,
+    divide_ohlc_by: int | float | None = None,
+    sleep_timer: bool = True,
+    user_subscription: str = "Free",
+):
+    """
+    Direct FMP API implementation for retrieving historical stock data.
+    
+    This is the internal implementation that makes direct calls to FMP API.
+    Use get_historical_data() instead, which provides intelligent caching.
+
+    Args:
+        ticker (str): The ticker symbol to retrieve data for.
+        api_key (str): API key for the financial data provider.
+        start (str, optional): Start date in 'YYYY-MM-DD' format. Defaults to None.
+        end (str, optional): End date in 'YYYY-MM-DD' format. Defaults to None.
+        interval (str, optional): Data interval (e.g., '1d', '1wk'). Defaults to '1d'.
+        return_column (str, optional): Column to use for return calculations. Defaults to 'Adj Close'.
+        risk_free_rate (pd.DataFrame, optional): Risk free rate data. Defaults to an empty DataFrame.
+        include_dividends (bool, optional): Whether to include dividends. Defaults to True.
+        divide_ohlc_by (int | float | None, optional): Value to divide OHLC data by. Defaults to None.
+        sleep_timer (bool, optional): Whether to use sleep timer on rate limits. Defaults to True.
+        user_subscription (str): Subscription type. Defaults to "Free".
+
+    Raises:
+        ValueError: If the start date is after the end date.
+
+    Returns:
+        pd.DataFrame: Historical stock data with OHLC, Volume, Dividends, and derived metrics.
     """
     # Additional data is collected to ensure return calculations are correct
     end_date_value = (
@@ -408,6 +600,117 @@ def get_historical_data(
     )
 
     return historical_data
+
+
+def _get_historical_data_cboe(
+    ticker: str,
+    start: str | None = None,
+    end: str | None = None,
+    interval: str = "1d",
+    return_column: str = "Adj Close",
+    risk_free_rate: pd.DataFrame = pd.DataFrame(),
+    divide_ohlc_by: int | float | None = None,
+) -> pd.DataFrame:
+    """
+    CBOE fallback implementation for retrieving historical stock data.
+    
+    This is used as a last resort when FMP API fails due to rate limits or other errors.
+    CBOE provides free public access without authentication, but has limited features:
+    - Supports only 1m and 1d intervals
+    - No dividend data available
+    - Limited to recent historical data
+    
+    Args:
+        ticker (str): The ticker symbol to retrieve data for.
+        start (str, optional): Start date in 'YYYY-MM-DD' format. Defaults to None.
+        end (str, optional): End date in 'YYYY-MM-DD' format. Defaults to None.
+        interval (str, optional): Data interval ('1d' or '1m'). Defaults to '1d'.
+        return_column (str, optional): Column to use for return calculations. Defaults to 'Adj Close'.
+        risk_free_rate (pd.DataFrame, optional): Risk free rate data. Defaults to an empty DataFrame.
+        divide_ohlc_by (int | float | None, optional): Value to divide OHLC data by. Defaults to None.
+
+    Returns:
+        pd.DataFrame: Historical stock data with OHLC, Volume, and derived metrics.
+                      Returns empty DataFrame if CBOE data retrieval fails.
+    """
+    try:
+        from openbb import obb
+        
+        logger.info(f"Attempting to retrieve {ticker} data using CBOE provider (fallback)")
+        
+        # CBOE only supports 1m and 1d intervals
+        cboe_interval = "1d" if interval not in ["1m", "1d"] else interval
+        
+        # Call OpenBB Platform with CBOE provider
+        result = obb.equity.price.historical(
+            symbol=ticker,
+            provider="cboe",
+            start_date=start,
+            end_date=end,
+            interval=cboe_interval,
+        )
+        
+        # Convert OBBject to DataFrame
+        if hasattr(result, "to_df"):
+            cboe_data = result.to_df()
+        else:
+            cboe_data = pd.DataFrame(result.results)
+        
+        if cboe_data.empty:
+            logger.warning(f"CBOE provider returned no data for {ticker}")
+            return pd.DataFrame()
+        
+        # Rename columns from lowercase to Title case to match FinanceToolkit format
+        cboe_data = cboe_data.rename(
+            columns={
+                "open": "Open",
+                "high": "High",
+                "low": "Low",
+                "close": "Close",
+                "volume": "Volume",
+            }
+        )
+        
+        # Ensure date is the index and convert to period
+        if "date" in cboe_data.columns:
+            cboe_data = cboe_data.set_index("date")
+        
+        cboe_data.index = pd.to_datetime(cboe_data.index)
+        cboe_data.index = cboe_data.index.to_period(freq="D")
+        
+        # Add Adj Close column (same as Close for CBOE data)
+        if "Adj Close" not in cboe_data.columns:
+            cboe_data["Adj Close"] = cboe_data["Close"]
+        
+        # CBOE doesn't provide dividend data, so set to 0
+        cboe_data["Dividends"] = 0
+        
+        # Ensure column order matches original implementation
+        base_columns = ["Open", "High", "Low", "Close", "Adj Close", "Volume", "Dividends"]
+        available_columns = [col for col in base_columns if col in cboe_data.columns]
+        cboe_data = cboe_data[available_columns]
+        
+        # Apply divide_ohlc_by if specified
+        if divide_ohlc_by:
+            np.seterr(divide="ignore", invalid="ignore")
+            ohlc_cols = ["Open", "High", "Low", "Close", "Adj Close"]
+            cboe_data[ohlc_cols] = cboe_data[ohlc_cols].div(divide_ohlc_by)
+        
+        # Enrich data with returns, volatility, etc.
+        cboe_data = helpers.enrich_historical_data(
+            historical_data=cboe_data,
+            start=start,
+            end=end,
+            return_column=return_column,
+            risk_free_rate=risk_free_rate,
+        )
+        
+        logger.info(f"Successfully retrieved {ticker} data from CBOE provider")
+        return cboe_data
+        
+    except Exception as e:
+        logger.error(f"CBOE provider failed for {ticker}: {str(e)}")
+        return pd.DataFrame()
 
 
 def get_intraday_data(
